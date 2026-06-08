@@ -485,14 +485,19 @@ void AzureObjectStorage::applyNewSettings(
     if (!options.allow_client_change)
         return;
 
+    auto settings_ptr = settings.get();
     bool is_client_for_disk = client.get()->IsClientForDisk();
 
     AzureBlobStorage::ConnectionParams params;
     params.endpoint = AzureBlobStorage::processEndpoint(config, config_prefix);
     params.auth_method = AzureBlobStorage::getAuthMethod(config, config_prefix);
-    params.client_options = AzureBlobStorage::getClientOptions(context, context->getSettingsRef(), *settings.get(), is_client_for_disk);
+    params.client_options = AzureBlobStorage::getClientOptions(context, context->getSettingsRef(), *settings_ptr, is_client_for_disk);
 
-    auto new_client = AzureBlobStorage::getContainerClient(params, /*readonly=*/ true);
+    auto new_client = AzureBlobStorage::getContainerClient(
+        params,
+        true,
+        settings_ptr->rbac_warmup_interval_sec,
+        settings_ptr->rbac_warmup_retry_multiplier);
     client.set(std::move(new_client));
 }
 

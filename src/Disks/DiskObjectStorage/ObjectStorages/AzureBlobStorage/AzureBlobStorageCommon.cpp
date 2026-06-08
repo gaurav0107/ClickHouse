@@ -87,6 +87,8 @@ namespace Setting
     extern const SettingsBool azure_check_objects_after_upload;
     extern const SettingsBool azure_use_adaptive_timeouts;
     extern const SettingsUInt64 azure_max_redirects;
+    extern const SettingsUInt64 azure_rbac_warmup_interval_sec;
+    extern const SettingsUInt64 azure_rbac_warmup_retry_multiplier;
     extern const SettingsUInt64 azure_connect_timeout_ms;
     extern const SettingsUInt64 azure_request_timeout_ms;
     extern const SettingsSeconds tcp_keep_alive_timeout;
@@ -159,11 +161,34 @@ static std::shared_ptr<Azure::Identity::ManagedIdentityCredential> getManagedIde
     return credential;
 }
 
-ContainerClientWrapper::ContainerClientWrapper(RawContainerClient client_, String blob_prefix_)
-    : client(std::move(client_)), blob_prefix(std::move(blob_prefix_))
+ContainerClientWrapper::ContainerClientWrapper(
+    RawContainerClient client_,
+    String blob_prefix_,
+    size_t rbac_warmup_interval_sec_,
+    size_t rbac_warmup_retry_multiplier_)
+    : client(std::move(client_))
+    , blob_prefix(std::move(blob_prefix_))
+    , created_at(std::chrono::steady_clock::now())
+    , rbac_warmup_interval_sec(rbac_warmup_interval_sec_)
+    , rbac_warmup_retry_multiplier(rbac_warmup_retry_multiplier_)
 {
     if (!blob_prefix.empty() && !blob_prefix.ends_with('/'))
         blob_prefix += '/';
+}
+
+bool ContainerClientWrapper::isInWarmupPeriod() const
+{
+    if (rbac_warmup_interval_sec == 0)
+        return false;
+    auto elapsed = std::chrono::steady_clock::now() - created_at;
+    return elapsed < std::chrono::seconds(rbac_warmup_interval_sec);
+}
+
+size_t ContainerClientWrapper::getEffectiveRetries(size_t base_retries) const
+{
+    if (base_retries <= 1)
+        return base_retries;
+    return isInWarmupPeriod() ? base_retries * rbac_warmup_retry_multiplier : base_retries;
 }
 
 BlobClient ContainerClientWrapper::GetBlobClient(const String & blob_name) const
@@ -675,27 +700,35 @@ std::unique_ptr<ServiceClient> ConnectionParams::createForService() const
     }
 }
 
-std::unique_ptr<ContainerClient> ConnectionParams::createForContainer() const
+std::unique_ptr<ContainerClient> ConnectionParams::createForContainer(
+    size_t rbac_warmup_interval_sec,
+    size_t rbac_warmup_retry_multiplier) const
 {
     try
     {
         if (!endpoint.sas_auth.empty())
         {
             RawContainerClient raw_client{endpoint.getContainerEndpoint(), client_options};
-            return std::make_unique<ContainerClient>(std::move(raw_client), endpoint.prefix);
+            return std::make_unique<ContainerClient>(
+                std::move(raw_client), endpoint.prefix,
+                rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
         }
 
-        return std::visit([this]<typename T>(const T & auth)
+        return std::visit([&]<typename T>(const T & auth)
         {
             if constexpr (std::is_same_v<T, ConnectionString>)
             {
                 auto raw_client = RawContainerClient::CreateFromConnectionString(auth.toUnderType(), endpoint.container_name, client_options);
-                return std::make_unique<ContainerClient>(std::move(raw_client), endpoint.prefix);
+                return std::make_unique<ContainerClient>(
+                    std::move(raw_client), endpoint.prefix,
+                    rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
             }
             else
             {
                 RawContainerClient raw_client{endpoint.getContainerEndpoint(), auth, client_options};
-                return std::make_unique<ContainerClient>(std::move(raw_client), endpoint.prefix);
+                return std::make_unique<ContainerClient>(
+                    std::move(raw_client), endpoint.prefix,
+                    rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
             }
         }, auth_method);
     }
@@ -760,19 +793,23 @@ static bool containerExists(const ContainerClient & client)
     }
 }
 
-std::unique_ptr<ContainerClient> getContainerClient(const ConnectionParams & params, bool readonly)
+std::unique_ptr<ContainerClient> getContainerClient(
+    const ConnectionParams & params,
+    bool readonly,
+    size_t rbac_warmup_interval_sec,
+    size_t rbac_warmup_retry_multiplier)
 {
     if (!params.endpoint.sas_auth.empty() || !params.endpoint.additional_params.empty())
-        return params.createForContainer();
+        return params.createForContainer(rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
 
     if (params.endpoint.container_already_exists.value_or(false) || readonly)
     {
-        return params.createForContainer();
+        return params.createForContainer(rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
     }
 
     if (!params.endpoint.container_already_exists.has_value())
     {
-        auto container_client = params.createForContainer();
+        auto container_client = params.createForContainer(rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
         if (containerExists(*container_client))
             return container_client;
     }
@@ -790,14 +827,16 @@ std::unique_ptr<ContainerClient> getContainerClient(const ConnectionParams & par
             ProfileEvents::increment(ProfileEvents::DiskAzureCreateContainer);
 
         auto raw_client = service_client->CreateBlobContainer(params.endpoint.container_name).Value;
-        return std::make_unique<ContainerClient>(std::move(raw_client), params.endpoint.prefix);
+        return std::make_unique<ContainerClient>(
+            std::move(raw_client), params.endpoint.prefix,
+            rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
     }
     catch (const Azure::Core::RequestFailedException & e)
     {
         /// If container_already_exists is not set (in config), ignore already exists error. Conflict - The specified container already exists.
         /// To avoid race with creation of container, handle this error despite that we have already checked the existence of container.
         if (!params.endpoint.container_already_exists.has_value() && e.StatusCode == Azure::Core::Http::HttpStatusCode::Conflict)
-            return params.createForContainer();
+            return params.createForContainer(rbac_warmup_interval_sec, rbac_warmup_retry_multiplier);
         throw;
     }
 }
@@ -1053,6 +1092,8 @@ std::unique_ptr<RequestSettings> getRequestSettings(const Settings & query_setti
     settings->sdk_retry_initial_backoff_ms = query_settings[Setting::azure_sdk_retry_initial_backoff_ms];
     settings->sdk_retry_max_backoff_ms = query_settings[Setting::azure_sdk_retry_max_backoff_ms];
     settings->check_objects_after_upload = query_settings[Setting::azure_check_objects_after_upload];
+    settings->rbac_warmup_interval_sec = query_settings[Setting::azure_rbac_warmup_interval_sec];
+    settings->rbac_warmup_retry_multiplier = query_settings[Setting::azure_rbac_warmup_retry_multiplier];
 
     return settings;
 }
@@ -1098,6 +1139,8 @@ std::unique_ptr<RequestSettings> getRequestSettings(const Poco::Util::AbstractCo
     settings->sdk_retry_max_backoff_ms = config.getUInt64(config_prefix + ".retry_max_backoff_ms", settings_ref[Setting::azure_sdk_retry_max_backoff_ms]);
 
     settings->check_objects_after_upload = config.getBool(config_prefix + ".check_objects_after_upload", settings_ref[Setting::azure_check_objects_after_upload]);
+    settings->rbac_warmup_interval_sec = config.getUInt64(config_prefix + ".rbac_warmup_interval_sec", settings_ref[Setting::azure_rbac_warmup_interval_sec]);
+    settings->rbac_warmup_retry_multiplier = config.getUInt64(config_prefix + ".rbac_warmup_retry_multiplier", settings_ref[Setting::azure_rbac_warmup_retry_multiplier]);
 
     return settings;
 }

@@ -111,7 +111,7 @@ bool ReadBufferFromAzureBlobStorage::nextImpl()
 
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::ReadBufferFromAzureMicroseconds);
 
-    AzureBlobStorage::ContainerClientWrapper::executeWithRetry(
+    blob_container_client->executeWithRetry(
         log, path, max_single_read_retries,
         [&](size_t attempt)
         {

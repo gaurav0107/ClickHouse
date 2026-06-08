@@ -11,6 +11,7 @@
 
 #endif
 
+#include <chrono>
 #include <functional>
 #include <Poco/Util/AbstractConfiguration.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
@@ -51,6 +52,8 @@ struct RequestSettings
     size_t max_upload_part_size = 5ULL * 1024 * 1024 * 1024;
     size_t max_single_part_copy_size = 256 * 1024 * 1024;
     size_t max_unexpected_write_error_retries = 4;
+    size_t rbac_warmup_interval_sec = 0;
+    size_t rbac_warmup_retry_multiplier = 3;
     size_t max_inflight_parts_for_one_file = 20;
     size_t max_blocks_in_multipart_upload = 50000;
     size_t strict_upload_part_size = 0;
@@ -144,7 +147,15 @@ struct UploadPartData
 class ContainerClientWrapper
 {
 public:
-    ContainerClientWrapper(RawContainerClient client_, String blob_prefix_);
+    ContainerClientWrapper(
+        RawContainerClient client_,
+        String blob_prefix_,
+        size_t rbac_warmup_interval_sec_ = 0,
+        size_t rbac_warmup_retry_multiplier_ = 3);
+
+    bool isInWarmupPeriod() const;
+
+    size_t getEffectiveRetries(size_t base_retries) const;
 
     /// Check if client is configured for disk. Doesn't call remote Azure.
     bool IsClientForDisk() const;
@@ -261,18 +272,21 @@ public:
 
     /// Unified retry wrapper for Azure SDK network calls.
     /// Retries transient failures with exponential backoff.
+    /// During RBAC warmup period, automatically boosts the retry budget.
     template <typename F>
-    static auto executeWithRetry(
+    auto executeWithRetry(
         LoggerPtr log,
         std::string_view resource_for_logging,
         size_t num_tries,
-        F && func) -> decltype(func(size_t{0}))
+        F && func) const -> decltype(func(size_t{0}))
     {
         if (!log)
             log = default_log;
 
+        const size_t effective_tries = getEffectiveRetries(num_tries);
+
         size_t sleep_ms = 100;
-        for (size_t i = 0; i < num_tries; ++i)
+        for (size_t i = 0; i < effective_tries; ++i)
         {
             try
             {
@@ -280,11 +294,13 @@ public:
             }
             catch (const Azure::Core::RequestFailedException & e)
             {
-                if (i + 1 == num_tries || !isRetryableAzureException(e))
+                if (i + 1 == effective_tries || !isRetryableAzureException(e))
                     throw;
                 /// TODO: should it be DEBUG at failed attempts? E.g. 403 is being logged, we want to soft-alert on it but keep retrying
-                LOG_DEBUG(log, "Azure call for `{}` failed at attempt {}/{}: {} {}",
-                          resource_for_logging, i + 1, num_tries, e.what(), e.Message);
+                LOG_DEBUG(log, "Azure call for `{}` failed at attempt {}/{}{}: {} {}",
+                          resource_for_logging, i + 1, effective_tries,
+                          (effective_tries != num_tries ? fmt::format(" (warmup, base {})", num_tries) : ""),
+                          e.what(), e.Message);
                 sleepForMilliseconds(sleep_ms);
                 sleep_ms *= 2;
             }
@@ -292,10 +308,11 @@ public:
             {
                 if (getCurrentExceptionCode() == ErrorCodes::CANNOT_ALLOCATE_MEMORY)
                     throw;
-                if (i + 1 >= num_tries)
+                if (i + 1 >= effective_tries)
                     throw;
-                LOG_DEBUG(log, "Azure call for `{}` failed at attempt {}/{}: {}",
-                          resource_for_logging, i + 1, num_tries,
+                LOG_DEBUG(log, "Azure call for `{}` failed at attempt {}/{}{}: {}",
+                          resource_for_logging, i + 1, effective_tries,
+                          (effective_tries != num_tries ? fmt::format(" (warmup, base {})", num_tries) : ""),
                           getCurrentExceptionMessage(false));
                 sleepForMilliseconds(sleep_ms);
                 sleep_ms *= 2;
@@ -334,6 +351,9 @@ private:
 
     RawContainerClient client;
     String blob_prefix;
+    std::chrono::steady_clock::time_point created_at;
+    size_t rbac_warmup_interval_sec;
+    size_t rbac_warmup_retry_multiplier;
 };
 
 using ContainerClient = ContainerClientWrapper;
@@ -350,12 +370,18 @@ struct ConnectionParams
     String getConnectionURL() const;
 
     std::unique_ptr<ServiceClient> createForService() const;
-    std::unique_ptr<ContainerClient> createForContainer() const;
+    std::unique_ptr<ContainerClient> createForContainer(
+        size_t rbac_warmup_interval_sec = 0,
+        size_t rbac_warmup_retry_multiplier = 3) const;
 };
 
 void processURL(const String & url, const String & container_name, Endpoint & endpoint, AuthMethod & auth_method);
 
-std::unique_ptr<ContainerClient> getContainerClient(const ConnectionParams & params, bool readonly);
+std::unique_ptr<ContainerClient> getContainerClient(
+    const ConnectionParams & params,
+    bool readonly,
+    size_t rbac_warmup_interval_sec = 0,
+    size_t rbac_warmup_retry_multiplier = 3);
 
 BlobClientOptions getClientOptions(
     const ContextPtr & context,
