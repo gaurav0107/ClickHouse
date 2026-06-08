@@ -178,7 +178,7 @@ BlockBlobClient ContainerClientWrapper::GetBlockBlobClient(const String & blob_n
 
 BlobContainerPropertiesRespones ContainerClientWrapper::GetProperties() const
 {
-    return executeWithRetryRethrow(nullptr, blob_prefix, 1, [&](size_t)
+    return executeWithRetry(nullptr, blob_prefix, 1, [&](size_t)
     {
         traceAzureGetProperties();
         return client.GetProperties();
@@ -187,7 +187,7 @@ BlobContainerPropertiesRespones ContainerClientWrapper::GetProperties() const
 
 Azure::Response<Azure::Storage::Blobs::Models::BlobProperties> ContainerClientWrapper::GetBlobProperties(const String & blob_name) const
 {
-    return executeWithRetryRethrow(nullptr, blob_prefix + blob_name, 1, [&](size_t)
+    return executeWithRetry(nullptr, blob_prefix + blob_name, 1, [&](size_t)
     {
         traceAzureGetProperties();
         return client.GetBlobClient(blob_prefix + blob_name).GetProperties();
@@ -196,7 +196,7 @@ Azure::Response<Azure::Storage::Blobs::Models::BlobProperties> ContainerClientWr
 
 ListBlobsPagedResponse ContainerClientWrapper::ListBlobs(const ListBlobsOptions & options) const
 {
-    return executeWithRetryRethrow(nullptr, blob_prefix, 1, [&](size_t)
+    return executeWithRetry(nullptr, blob_prefix, 1, [&](size_t)
     {
         traceAzureListObjects();
 
@@ -229,7 +229,7 @@ BlobContainerBatch ContainerClientWrapper::CreateBatch() const
 
 BlobBatchResultResponse ContainerClientWrapper::SubmitBatch(const BlobContainerBatch & batch) const
 {
-    return executeWithRetryRethrow(nullptr, "batch_submit", 1, [&](size_t)
+    return executeWithRetry(nullptr, "batch_submit", 1, [&](size_t)
     {
         return client.SubmitBatch(batch);
     });
@@ -298,51 +298,6 @@ void ContainerClientWrapper::traceAzureGetObject() const
 }
 
 
-void ContainerClientWrapper::logBlobStorageEventOnSuccess(
-    const BlobStorageLogWriterPtr & blob_log,
-    BlobStorageLogElement::EventType event_type,
-    const String & container_for_logging,
-    const String & blob_path_for_logging,
-    size_t data_size,
-    UInt64 elapsed_microseconds,
-    const String & local_path_for_logging)
-{
-    if (!blob_log)
-        return;
-    blob_log->addEvent(
-        event_type,
-        container_for_logging,
-        blob_path_for_logging,
-        local_path_for_logging,
-        data_size,
-        elapsed_microseconds,
-        0,
-        {});
-}
-
-void ContainerClientWrapper::logBlobStorageEventOnFailure(
-    const BlobStorageLogWriterPtr & blob_log,
-    BlobStorageLogElement::EventType event_type,
-    const String & container_for_logging,
-    const String & blob_path_for_logging,
-    size_t data_size,
-    UInt64 elapsed_microseconds,
-    Int32 status_code,
-    const String & error_message,
-    const String & local_path_for_logging)
-{
-    if (!blob_log)
-        return;
-    blob_log->addEvent(
-        event_type,
-        container_for_logging,
-        blob_path_for_logging,
-        local_path_for_logging,
-        data_size,
-        elapsed_microseconds,
-        status_code,
-        error_message);
-}
 
 void ContainerClientWrapper::applyAccessConditions(
     Azure::Storage::Blobs::BlobAccessConditions & access_conditions,
@@ -358,17 +313,17 @@ void ContainerClientWrapper::applyAccessConditions(
 Azure::Response<Azure::Storage::Blobs::Models::DownloadBlobResult>
 ContainerClientWrapper::downloadRange(
     const String & blob_name,
+    const String & container_name,
     size_t range_offset,
     size_t range_length,
     size_t num_tries,
     LoggerPtr log,
     const BlobStorageLogWriterPtr & blob_log,
-    const String & container_for_logging,
-    size_t outer_attempt) const
+    DownloadResponseHandler response_handler) const
 {
-    return executeWithRetryRethrow(
+    return executeWithRetry(
         log, blob_name, num_tries,
-        [&](size_t /*inner_attempt*/)
+        [&](size_t attempt)
         {
             Azure::Storage::Blobs::DownloadBlobOptions options;
             Azure::Nullable<int64_t> length{};
@@ -377,12 +332,8 @@ ContainerClientWrapper::downloadRange(
             options.Range = {static_cast<int64_t>(range_offset), length};
 
             traceAzureGetObject();
-            /// The SDK retry-context attempt is the caller's outer attempt
-            /// (held constant across this helper's inner retries) — preserves
-            /// pre-refactor behaviour where `azure_context` was built once
-            /// from `attempt` before the inner retry loop.
             auto azure_context = Azure::Core::Context()
-                .WithValue(PocoAzureHTTPClient::getSDKContextKeyForBufferRetry(), outer_attempt);
+                .WithValue(PocoAzureHTTPClient::getSDKContextKeyForBufferRetry(), attempt);
 
             Stopwatch watch;
             try
@@ -393,20 +344,26 @@ ContainerClientWrapper::downloadRange(
                     throw Exception(ErrorCodes::RECEIVED_EMPTY_DATA,
                         "Null body stream in Azure download response for {}", blob_prefix + blob_name);
 
-                logBlobStorageEventOnSuccess(
-                    blob_log, BlobStorageLogElement::EventType::Read,
-                    container_for_logging, blob_prefix + blob_name,
-                    static_cast<size_t>(response.Value.BodyStream->Length()),
-                    watch.elapsedMicroseconds());
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::Read,
+                        container_name, blob_prefix + blob_name, {},
+                        static_cast<size_t>(response.Value.BodyStream->Length()),
+                        watch.elapsedMicroseconds(), 0, {});
+
+                if (response_handler)
+                    response_handler(response);
+
                 return response;
             }
             catch (const Azure::Core::RequestFailedException & e)
             {
-                logBlobStorageEventOnFailure(
-                    blob_log, BlobStorageLogElement::EventType::Read,
-                    container_for_logging, blob_prefix + blob_name,
-                    range_length, watch.elapsedMicroseconds(),
-                    static_cast<Int32>(e.StatusCode), e.Message);
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::Read,
+                        container_name, blob_prefix + blob_name, {},
+                        range_length, watch.elapsedMicroseconds(),
+                        static_cast<Int32>(e.StatusCode), e.Message);
                 ProfileEvents::increment(ProfileEvents::ReadBufferFromAzureRequestsErrors);
                 throw;
             }
@@ -415,15 +372,15 @@ ContainerClientWrapper::downloadRange(
 
 void ContainerClientWrapper::uploadSinglePart(
     const String & blob_name,
+    const String & container_name,
     const uint8_t * data,
     size_t data_size,
     const WriteSettings * write_settings,
     size_t num_tries,
     LoggerPtr log,
-    const BlobStorageLogWriterPtr & blob_log,
-    const String & container_for_logging) const
+    const BlobStorageLogWriterPtr & blob_log) const
 {
-    executeWithRetryRethrow(
+    executeWithRetry(
         log, blob_name, num_tries,
         [&](size_t attempt)
         {
@@ -455,20 +412,22 @@ void ContainerClientWrapper::uploadSinglePart(
             try
             {
                 bbc.Upload(stream, options, azure_context);
-                logBlobStorageEventOnSuccess(
-                    blob_log, BlobStorageLogElement::EventType::Upload,
-                    container_for_logging, blob_prefix + blob_name,
-                    data_size, watch.elapsedMicroseconds());
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::Upload,
+                        container_name, blob_prefix + blob_name, {},
+                        data_size, watch.elapsedMicroseconds(), 0, {});
                 if (rlock)
                     rlock->unlock(data_size);
             }
             catch (const Azure::Core::RequestFailedException & e)
             {
-                logBlobStorageEventOnFailure(
-                    blob_log, BlobStorageLogElement::EventType::Upload,
-                    container_for_logging, blob_prefix + blob_name,
-                    data_size, watch.elapsedMicroseconds(),
-                    static_cast<Int32>(e.StatusCode), e.Message);
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::Upload,
+                        container_name, blob_prefix + blob_name, {},
+                        data_size, watch.elapsedMicroseconds(),
+                        static_cast<Int32>(e.StatusCode), e.Message);
                 throw;
             }
         });
@@ -476,16 +435,16 @@ void ContainerClientWrapper::uploadSinglePart(
 
 void ContainerClientWrapper::stageBlock(
     const String & blob_name,
+    const String & container_name,
     const String & block_id,
     const uint8_t * data,
     size_t data_size,
     const WriteSettings * write_settings,
     size_t num_tries,
     LoggerPtr log,
-    const BlobStorageLogWriterPtr & blob_log,
-    const String & container_for_logging) const
+    const BlobStorageLogWriterPtr & blob_log) const
 {
-    executeWithRetryRethrow(
+    executeWithRetry(
         log, blob_name, num_tries,
         [&](size_t attempt)
         {
@@ -509,20 +468,22 @@ void ContainerClientWrapper::stageBlock(
             try
             {
                 bbc.StageBlock(block_id, stream, Azure::Storage::Blobs::StageBlockOptions{}, azure_context);
-                logBlobStorageEventOnSuccess(
-                    blob_log, BlobStorageLogElement::EventType::MultiPartUploadWrite,
-                    container_for_logging, blob_prefix + blob_name,
-                    data_size, watch.elapsedMicroseconds());
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::MultiPartUploadWrite,
+                        container_name, blob_prefix + blob_name, {},
+                        data_size, watch.elapsedMicroseconds(), 0, {});
                 if (rlock)
                     rlock->unlock(data_size);
             }
             catch (const Azure::Core::RequestFailedException & e)
             {
-                logBlobStorageEventOnFailure(
-                    blob_log, BlobStorageLogElement::EventType::MultiPartUploadWrite,
-                    container_for_logging, blob_prefix + blob_name,
-                    data_size, watch.elapsedMicroseconds(),
-                    static_cast<Int32>(e.StatusCode), e.Message);
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::MultiPartUploadWrite,
+                        container_name, blob_prefix + blob_name, {},
+                        data_size, watch.elapsedMicroseconds(),
+                        static_cast<Int32>(e.StatusCode), e.Message);
                 throw;
             }
         });
@@ -530,14 +491,14 @@ void ContainerClientWrapper::stageBlock(
 
 void ContainerClientWrapper::commitBlockList(
     const String & blob_name,
+    const String & container_name,
     const std::vector<std::string> & block_ids,
     const WriteSettings * write_settings,
     size_t num_tries,
     LoggerPtr log,
-    const BlobStorageLogWriterPtr & blob_log,
-    const String & container_for_logging) const
+    const BlobStorageLogWriterPtr & blob_log) const
 {
-    executeWithRetryRethrow(
+    executeWithRetry(
         log, blob_name, num_tries,
         [&](size_t attempt)
         {
@@ -557,18 +518,20 @@ void ContainerClientWrapper::commitBlockList(
             try
             {
                 bbc.CommitBlockList(block_ids, options, azure_context);
-                logBlobStorageEventOnSuccess(
-                    blob_log, BlobStorageLogElement::EventType::MultiPartUploadComplete,
-                    container_for_logging, blob_prefix + blob_name,
-                    0, watch.elapsedMicroseconds());
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::MultiPartUploadComplete,
+                        container_name, blob_prefix + blob_name, {},
+                        0, watch.elapsedMicroseconds(), 0, {});
             }
             catch (const Azure::Core::RequestFailedException & e)
             {
-                logBlobStorageEventOnFailure(
-                    blob_log, BlobStorageLogElement::EventType::MultiPartUploadComplete,
-                    container_for_logging, blob_prefix + blob_name,
-                    0, watch.elapsedMicroseconds(),
-                    static_cast<Int32>(e.StatusCode), e.Message);
+                if (blob_log)
+                    blob_log->addEvent(
+                        BlobStorageLogElement::EventType::MultiPartUploadComplete,
+                        container_name, blob_prefix + blob_name, {},
+                        0, watch.elapsedMicroseconds(),
+                        static_cast<Int32>(e.StatusCode), e.Message);
                 throw;
             }
         });
@@ -576,10 +539,10 @@ void ContainerClientWrapper::commitBlockList(
 
 void ContainerClientWrapper::deleteBlobSingleWithBlobStorageLog(
     const String & blob_name,
+    const String & container_name,
+    const String & local_path,
     bool if_exists,
     const BlobStorageLogWriterPtr & blob_log,
-    const String & container_for_logging,
-    const String & local_path_for_logging,
     size_t bytes_size_for_logging) const
 {
     traceAzureDeleteObjects(1);
@@ -587,7 +550,7 @@ void ContainerClientWrapper::deleteBlobSingleWithBlobStorageLog(
     const String full_path = blob_prefix + blob_name;
     Stopwatch watch;
 
-    executeWithRetryRethrow(nullptr, full_path, 1, [&](size_t)
+    executeWithRetry(nullptr, full_path, 1, [&](size_t)
     {
         try
         {
@@ -599,20 +562,20 @@ void ContainerClientWrapper::deleteBlobSingleWithBlobStorageLog(
                     full_path,
                     delete_info.RawResponse ? delete_info.RawResponse->GetReasonPhrase() : "Unknown");
 
-            logBlobStorageEventOnSuccess(
-                blob_log, BlobStorageLogElement::EventType::Delete,
-                container_for_logging, full_path,
-                bytes_size_for_logging, watch.elapsedMicroseconds(),
-                local_path_for_logging);
+            if (blob_log)
+                blob_log->addEvent(
+                    BlobStorageLogElement::EventType::Delete,
+                    container_name, full_path, local_path,
+                    bytes_size_for_logging, watch.elapsedMicroseconds(), 0, {});
         }
         catch (const Azure::Core::RequestFailedException & e)
         {
-            logBlobStorageEventOnFailure(
-                blob_log, BlobStorageLogElement::EventType::Delete,
-                container_for_logging, full_path,
-                bytes_size_for_logging, watch.elapsedMicroseconds(),
-                static_cast<Int32>(e.StatusCode), e.Message,
-                local_path_for_logging);
+            if (blob_log)
+                blob_log->addEvent(
+                    BlobStorageLogElement::EventType::Delete,
+                    container_name, full_path, local_path,
+                    bytes_size_for_logging, watch.elapsedMicroseconds(),
+                    static_cast<Int32>(e.StatusCode), e.Message);
 
             /// `if_exists=true` swallows a NotFound (object already gone is fine).
             if (if_exists && e.StatusCode == Azure::Core::Http::HttpStatusCode::NotFound)
@@ -647,7 +610,7 @@ bool ContainerClientWrapper::UpdateBlobTag(
     const String & tag_value,
     LoggerPtr log) const
 {
-    return executeWithRetryRethrow(log, blob_name, 1, [&](size_t)
+    return executeWithRetry(log, blob_name, 1, [&](size_t)
     {
         auto tags = getBlobTagsForUpdate(blob_name);
         const auto tag_iter = tags.find(tag_key);
@@ -835,7 +798,7 @@ std::unique_ptr<ContainerClient> getContainerClient(const ConnectionParams & par
         /// To avoid race with creation of container, handle this error despite that we have already checked the existence of container.
         if (!params.endpoint.container_already_exists.has_value() && e.StatusCode == Azure::Core::Http::HttpStatusCode::Conflict)
             return params.createForContainer();
-        rethrowAzureException(e, params.endpoint.container_name);
+        throw;
     }
 }
 

@@ -63,7 +63,7 @@ public:
     ObjectMetadata getObjectMetadataFromTheLastRequest() const;
 
 private:
-    void initialize(size_t attempt);
+    void initialize();
     void setMetadataFromResponse(const Azure::Storage::Blobs::Models::DownloadBlobDetails & details, size_t blob_size) const;
 
     std::unique_ptr<Azure::Core::IO::BodyStream> data_stream;

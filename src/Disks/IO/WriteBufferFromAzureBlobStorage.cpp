@@ -117,12 +117,12 @@ void WriteBufferFromAzureBlobStorage::preFinalize()
         {
             auto part_data = std::move(detached_part_data.front());
             blob_container_client->uploadSinglePart(
-                blob_path,
+                blob_path, container_for_logging,
                 reinterpret_cast<const uint8_t *>(part_data.memory.data()),
                 part_data.data_size,
                 &write_settings,
                 max_unexpected_write_error_retries, log,
-                blob_log, container_for_logging);
+                blob_log);
             LOG_TRACE(limited_log, "Committed single block for blob `{}`", blob_path);
             detached_part_data.pop_front();
             return;
@@ -131,10 +131,12 @@ void WriteBufferFromAzureBlobStorage::preFinalize()
         else if (detached_part_data.empty())
         {
             blob_container_client->uploadSinglePart(
-                blob_path, /* data */ nullptr, /* data_size */ 0,
+                blob_path, container_for_logging,
+                nullptr,
+                0,
                 &write_settings,
                 max_unexpected_write_error_retries, log,
-                blob_log, container_for_logging);
+                blob_log);
             LOG_TRACE(log, "Committed single empty block for blob `{}`", blob_path);
             return;
         }
@@ -158,9 +160,9 @@ void WriteBufferFromAzureBlobStorage::finalizeImpl()
     if (!block_ids.empty())
     {
         blob_container_client->commitBlockList(
-            blob_path, block_ids, &write_settings,
+            blob_path, container_for_logging, block_ids, &write_settings,
             max_unexpected_write_error_retries, log,
-            blob_log, container_for_logging);
+            blob_log);
         LOG_TRACE(limited_log, "Committed {} blocks for blob `{}`", block_ids.size(), blob_path);
     }
 
@@ -292,12 +294,12 @@ void WriteBufferFromAzureBlobStorage::writePart(WriteBufferFromAzureBlobStorage:
         const auto & worker_part_data = std::get<1>(*worker_data);
 
         blob_container_client->stageBlock(
-            blob_path, data_block_id,
+            blob_path, container_for_logging, data_block_id,
             reinterpret_cast<const uint8_t *>(worker_part_data.memory.data()),
             worker_part_data.data_size,
             &write_settings,
             max_unexpected_write_error_retries, log,
-            blob_log, container_for_logging);
+            blob_log);
     };
 
     task_tracker->add(std::move(upload_worker));

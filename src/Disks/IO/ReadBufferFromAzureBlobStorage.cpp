@@ -98,7 +98,7 @@ bool ReadBufferFromAzureBlobStorage::nextImpl()
     }
 
     if (!initialized)
-        initialize(/* attempt */ 0);
+        initialize();
 
     if (use_external_buffer)
     {
@@ -111,30 +111,26 @@ bool ReadBufferFromAzureBlobStorage::nextImpl()
 
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::ReadBufferFromAzureMicroseconds);
 
-    AzureBlobStorage::ContainerClientWrapper::executeWithRetryRethrow(
+    AzureBlobStorage::ContainerClientWrapper::executeWithRetry(
         log, path, max_single_read_retries,
         [&](size_t attempt)
         {
-            if (attempt > 0)
-            {
-                /// Reopen the body stream with a fresh attempt number on the
-                /// SDK retry context. `initialize` has its own inner retry
-                /// loop (max_single_download_retries) and the wrapper inside
-                /// records its own BlobStorageLog + error-counter events.
-                initialized = false;
-                initialize(attempt);
-            }
             ResourceGuard rlock(ResourceGuard::Metrics::getIORead(),
                                 read_settings.io_scheduling.read_resource_link, to_read_bytes);
+
+            if (attempt > 0)
+            {
+                initialized = false;
+                initialize();
+            }
+
             try
             {
                 bytes_read = data_stream->ReadToCount(reinterpret_cast<uint8_t *>(data_ptr), to_read_bytes);
             }
             catch (...)
             {
-                /// `ReadToCount` is a BodyStream method, not a ContainerClientWrapper
-                /// call, so the wrapper's auto-counter does not fire here.
-                /// Increment explicitly to preserve per-failure counting.
+                /// Incrementing explicitly to prevent per-failure counting
                 ProfileEvents::increment(ProfileEvents::ReadBufferFromAzureRequestsErrors);
                 throw;
             }
@@ -213,26 +209,26 @@ off_t ReadBufferFromAzureBlobStorage::getPosition()
     return offset - available();
 }
 
-void ReadBufferFromAzureBlobStorage::initialize(size_t attempt)
+void ReadBufferFromAzureBlobStorage::initialize()
 {
     if (initialized)
         return;
 
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::ReadBufferFromAzureInitMicroseconds);
 
-    auto download_response = blob_container_client->downloadRange(
-        path,
-        /* range_offset */ static_cast<size_t>(offset),
-        /* range_length */ read_until_position != 0 ? read_until_position - offset : 0,
+    blob_container_client->downloadRange(
+        path, container_for_logging,
+        static_cast<size_t>(offset),
+        read_until_position != 0 ? read_until_position - offset : 0,
         max_single_download_retries, log,
-        blob_storage_log, container_for_logging,
-        /* outer_attempt */ attempt);
-
-    setMetadataFromResponse(download_response.Value.Details, download_response.Value.BlobSize);
-    data_stream = std::move(download_response.Value.BodyStream);
-    total_size = data_stream->Length() + offset;
-
-    initialized = true;
+        blob_storage_log,
+        [&](auto & download_response)
+        {
+            setMetadataFromResponse(download_response.Value.Details, download_response.Value.BlobSize);
+            data_stream = std::move(download_response.Value.BodyStream);
+            total_size = data_stream->Length() + offset;
+            initialized = true;
+        });
 }
 
 std::optional<size_t> ReadBufferFromAzureBlobStorage::tryGetFileSize()
@@ -254,20 +250,16 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
 
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::ReadBufferFromAzureMicroseconds);
 
-    AzureBlobStorage::ContainerClientWrapper::executeWithRetryRethrow(
-        log, path, max_single_download_retries,
-        [&](size_t attempt)
-        {
-            while (n > 0)
+    while (n > 0)
+    {
+        blob_container_client->downloadRange(
+            path, container_for_logging,
+            range_begin,
+            n,
+            max_single_download_retries, log,
+            blob_storage_log,
+            [&](auto & download_response)
             {
-                auto download_response = blob_container_client->downloadRange(
-                    path,
-                    range_begin,
-                    n,
-                    1, log,
-                    blob_storage_log, container_for_logging,
-                    attempt);
-
                 setMetadataFromResponse(download_response.Value.Details, download_response.Value.BlobSize);
 
                 std::unique_ptr<Azure::Core::IO::BodyStream> body_stream = std::move(download_response.Value.BodyStream);
@@ -292,8 +284,8 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
                 range_begin += bytes_copied;
                 to += bytes_copied;
                 n -= bytes_copied;
-            }
-        });
+            });
+    }
 
     return initial_n;
 }

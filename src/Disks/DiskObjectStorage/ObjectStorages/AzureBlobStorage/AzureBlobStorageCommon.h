@@ -11,6 +11,7 @@
 
 #endif
 
+#include <functional>
 #include <Poco/Util/AbstractConfiguration.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Interpreters/Context_fwd.h>
@@ -140,10 +141,6 @@ struct UploadPartData
 /// This wrapper is the single entry point to Azure SDK.
 /// Callers should NOT acquire raw `BlobClient`/`BlockBlobClient` objects —
 /// use the named data-plane methods below or add new ones.
-///
-/// Every public method that makes a network call is wrapped with
-/// `executeWithRetryRethrow` which translates HTTP 403 into
-/// `AZURE_ACCESS_DENIED` and optionally retries transient failures.
 class ContainerClientWrapper
 {
 public:
@@ -188,58 +185,60 @@ public:
         const String & tag_value,
         LoggerPtr log) const;
 
+    using DownloadResponseHandler = std::function<void(Azure::Response<Azure::Storage::Blobs::Models::DownloadBlobResult> &)>;
+
     /// Download a byte range from a blob. Calls remote Azure.
     Azure::Response<Azure::Storage::Blobs::Models::DownloadBlobResult>
         downloadRange(
             const String & blob_name,
+            const String & container_name,
             size_t range_offset,
             size_t range_length,
             size_t num_tries,
             LoggerPtr log,
             const BlobStorageLogWriterPtr & blob_log,
-            const String & container_for_logging,
-            size_t outer_attempt = 0) const;
+            DownloadResponseHandler response_handler = {}) const;
 
     /// Upload blob content in a single request. Calls remote Azure.
     void uploadSinglePart(
         const String & blob_name,
+        const String & container_name,
         const uint8_t * data,
         size_t data_size,
         const WriteSettings * write_settings,
         size_t num_tries,
         LoggerPtr log,
-        const BlobStorageLogWriterPtr & blob_log,
-        const String & container_for_logging) const;
+        const BlobStorageLogWriterPtr & blob_log) const;
 
     /// Stage a block for multipart upload. Calls remote Azure.
     void stageBlock(
         const String & blob_name,
+        const String & container_name,
         const String & block_id,
         const uint8_t * data,
         size_t data_size,
         const WriteSettings * write_settings,
         size_t num_tries,
         LoggerPtr log,
-        const BlobStorageLogWriterPtr & blob_log,
-        const String & container_for_logging) const;
+        const BlobStorageLogWriterPtr & blob_log) const;
 
     /// Commit staged blocks to finalize upload. Calls remote Azure.
     void commitBlockList(
         const String & blob_name,
+        const String & container_name,
         const std::vector<std::string> & block_ids,
         const WriteSettings * write_settings,
         size_t num_tries,
         LoggerPtr log,
-        const BlobStorageLogWriterPtr & blob_log,
-        const String & container_for_logging) const;
+        const BlobStorageLogWriterPtr & blob_log) const;
 
-    /// Delete a single blob with logging. Calls remote Azure.
+    /// Delete a single blob. Calls remote Azure.
     void deleteBlobSingleWithBlobStorageLog(
         const String & blob_name,
+        const String & container_name,
+        const String & local_path,
         bool if_exists,
         const BlobStorageLogWriterPtr & blob_log,
-        const String & container_for_logging,
-        const String & local_path_for_logging,
         size_t bytes_size_for_logging) const;
 
     /// Server-side copy from a source URI. Calls remote Azure.
@@ -249,7 +248,7 @@ public:
         const String & source_uri,
         const Options & options) const
     {
-        return executeWithRetryRethrow(nullptr, dest_blob_name, 1, [&](size_t)
+        return executeWithRetry(nullptr, dest_blob_name, 1, [&](size_t)
         {
             traceAzureCopyObject();
             auto bbc = client.GetBlockBlobClient(blob_prefix + dest_blob_name);
@@ -260,12 +259,10 @@ public:
         });
     }
 
-    /// Unified error-handling wrapper for all Azure SDK network calls.
-    /// Translates HTTP 403 → `AZURE_ACCESS_DENIED`. When `num_tries > 1`,
-    /// retries transient failures with exponential backoff.
-    /// Pass `num_tries = 1` for control-plane calls (no retry).
+    /// Unified retry wrapper for Azure SDK network calls.
+    /// Retries transient failures with exponential backoff.
     template <typename F>
-    static auto executeWithRetryRethrow(
+    static auto executeWithRetry(
         LoggerPtr log,
         std::string_view resource_for_logging,
         size_t num_tries,
@@ -284,7 +281,8 @@ public:
             catch (const Azure::Core::RequestFailedException & e)
             {
                 if (i + 1 == num_tries || !isRetryableAzureException(e))
-                    rethrowAzureException(e, std::string{resource_for_logging});
+                    throw;
+                /// TODO: should it be DEBUG at failed attempts? E.g. 403 is being logged, we want to soft-alert on it but keep retrying
                 LOG_DEBUG(log, "Azure call for `{}` failed at attempt {}/{}: {} {}",
                           resource_for_logging, i + 1, num_tries, e.what(), e.Message);
                 sleepForMilliseconds(sleep_ms);
@@ -321,26 +319,6 @@ private:
     void traceAzureStageBlock() const;
     void traceAzureCommitBlockList() const;
     void traceAzureGetObject() const;
-
-    static void logBlobStorageEventOnSuccess(
-        const BlobStorageLogWriterPtr & blob_log,
-        BlobStorageLogElement::EventType event_type,
-        const String & container_for_logging,
-        const String & blob_path_for_logging,
-        size_t data_size,
-        UInt64 elapsed_microseconds,
-        const String & local_path_for_logging = {});
-
-    static void logBlobStorageEventOnFailure(
-        const BlobStorageLogWriterPtr & blob_log,
-        BlobStorageLogElement::EventType event_type,
-        const String & container_for_logging,
-        const String & blob_path_for_logging,
-        size_t data_size,
-        UInt64 elapsed_microseconds,
-        Int32 status_code,
-        const String & error_message,
-        const String & local_path_for_logging = {});
 
     static void applyAccessConditions(
         Azure::Storage::Blobs::BlobAccessConditions & access_conditions,

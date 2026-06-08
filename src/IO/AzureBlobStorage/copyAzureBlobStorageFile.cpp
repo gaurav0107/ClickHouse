@@ -177,21 +177,21 @@ namespace
             }
 
             client->uploadSinglePart(
-                dest_blob,
+                dest_blob, dest_container_for_logging,
                 reinterpret_cast<const uint8_t *>(memory.data()),
                 total_size,
                 /* write_settings */ nullptr,   // copy path: no AccessConditions, no ResourceGuard
                 /* num_tries     */ 1,          // copy path: no retry
-                log, blob_storage_log, dest_container_for_logging);
+                log, blob_storage_log);
         }
 
         void completeMultipartUpload()
         {
             client->commitBlockList(
-                dest_blob, block_ids,
+                dest_blob, dest_container_for_logging, block_ids,
                 /* write_settings */ nullptr,
                 /* num_tries     */ 1,
-                log, blob_storage_log, dest_container_for_logging);
+                log, blob_storage_log);
         }
 
         void performMultipartUpload()
@@ -314,12 +314,12 @@ namespace
             const auto & block_id = task.block_ids.emplace_back(getRandomASCIIString(64));
 
             client->stageBlock(
-                dest_blob, block_id,
+                dest_blob, dest_container_for_logging, block_id,
                 reinterpret_cast<const uint8_t *>(memory.data()),
                 size_to_stage,
                 /* write_settings */ nullptr,
                 /* num_tries     */ 1,
-                log, blob_storage_log, dest_container_for_logging);
+                log, blob_storage_log);
 
             LOG_TRACE(log, "Writing part. Container: {}, Blob: {}, block_id: {}, size: {}",
                       dest_container_for_logging, dest_blob, block_id, size_to_stage);
@@ -414,12 +414,7 @@ void copyAzureBlobStorageFile(
 
                 Azure::Storage::Blobs::StartBlobCopyOperation operation = dest_client->copyBlobFromUri(dest_blob, source_uri, copy_options);
 
-                auto copy_response = AzureBlobStorage::ContainerClientWrapper::executeWithRetryRethrow(
-                    nullptr, dest_blob, 1,
-                    [&](size_t)
-                    {
-                        return operation.PollUntilDone(std::chrono::milliseconds(100));
-                    });
+                auto copy_response = operation.PollUntilDone(std::chrono::milliseconds(100));
                 auto properties_model = copy_response.Value;
 
                 auto copy_status = properties_model.CopyStatus;

@@ -15,7 +15,6 @@
 #include <Disks/IO/ReadBufferFromRemoteFSGather.h>
 #include <Disks/IO/AsynchronousBoundedReadBuffer.h>
 #include <IO/AzureBlobStorage/copyAzureBlobStorageFile.h>
-#include <IO/AzureBlobStorage/isRetryableAzureException.h>
 
 
 #include <IO/WriteBufferFromString.h>
@@ -31,9 +30,6 @@ namespace CurrentMetrics
     extern const Metric ObjectStorageAzureThreadsActive;
     extern const Metric ObjectStorageAzureThreadsScheduled;
 }
-
-/// All ProfileEvent increments for Azure operations are now inside
-/// `ContainerClientWrapper::traceAzure*` helpers; no externs needed here.
 
 namespace DB
 {
@@ -166,46 +162,41 @@ void AzureObjectStorage::listObjects(const std::string & path, RelativePathsWith
 {
     auto client_ptr = client.get();
 
-    AzureBlobStorage::ContainerClientWrapper::executeWithRetryRethrow(
-        nullptr, path, 1,
-        [&](size_t)
+    Azure::Storage::Blobs::ListBlobsOptions options;
+    options.Prefix = path;
+    if (max_keys)
+        options.PageSizeHint = max_keys;
+    else
+        options.PageSizeHint = settings.get()->list_object_keys_size;
+
+    while (true)
+    {
+        auto blob_list_response = client_ptr->ListBlobs(options);
+        const auto & blobs_list = blob_list_response.Blobs;
+
+        for (const auto & blob : blobs_list)
         {
-            Azure::Storage::Blobs::ListBlobsOptions options;
-            options.Prefix = path;
-            if (max_keys)
-                options.PageSizeHint = max_keys;
-            else
-                options.PageSizeHint = settings.get()->list_object_keys_size;
+            children.emplace_back(std::make_shared<RelativePathWithMetadata>(
+                blob.Name,
+                ObjectMetadata{
+                    .size_bytes = static_cast<uint64_t>(blob.BlobSize),
+                    .last_modified = Poco::Timestamp::fromEpochTime(
+                        std::chrono::duration_cast<std::chrono::seconds>(
+                            static_cast<std::chrono::system_clock::time_point>(blob.Details.LastModified).time_since_epoch()).count()),
+                    .etag = blob.Details.ETag.ToString(),
+                    .tags = {},
+                    .attributes = {},
+                }));
+        }
 
-            while (true)
-            {
-                auto blob_list_response = client_ptr->ListBlobs(options);
-                const auto & blobs_list = blob_list_response.Blobs;
+        if (max_keys && children.size() >= max_keys)
+            break;
 
-                for (const auto & blob : blobs_list)
-                {
-                    children.emplace_back(std::make_shared<RelativePathWithMetadata>(
-                        blob.Name,
-                        ObjectMetadata{
-                            .size_bytes = static_cast<uint64_t>(blob.BlobSize),
-                            .last_modified = Poco::Timestamp::fromEpochTime(
-                                std::chrono::duration_cast<std::chrono::seconds>(
-                                    static_cast<std::chrono::system_clock::time_point>(blob.Details.LastModified).time_since_epoch()).count()),
-                            .etag = blob.Details.ETag.ToString(),
-                            .tags = {},
-                            .attributes = {},
-                        }));
-                }
+        if (!blob_list_response.NextPageToken.HasValue() || blob_list_response.NextPageToken.Value().empty())
+            break;
 
-                if (max_keys && children.size() >= max_keys)
-                    break;
-
-                if (!blob_list_response.NextPageToken.HasValue() || blob_list_response.NextPageToken.Value().empty())
-                    break;
-
-                options.ContinuationToken = blob_list_response.NextPageToken;
-            }
-        });
+        options.ContinuationToken = blob_list_response.NextPageToken;
+    }
 }
 
 std::unique_ptr<ReadBufferFromFileBase> AzureObjectStorage::readObject( /// NOLINT
@@ -296,10 +287,10 @@ void AzureObjectStorage::removeObjectImpl(
     LOG_TEST(log, "Removing single object: {}", object.remote_path);
     client_ptr->deleteBlobSingleWithBlobStorageLog(
         object.remote_path,
-        if_exists,
-        blob_storage_log,
         connection_params.getContainer(),
         object.local_path,
+        if_exists,
+        blob_storage_log,
         object.bytes_size);
 }
 
@@ -363,7 +354,6 @@ void AzureObjectStorage::removeObjectsBatchIfExists(
 
         size_t avg_elapsed_us = watch.elapsedMicroseconds() / object_batch.size();
         std::exception_ptr throw_at_end;
-        String throw_at_end_path;
         for (const auto [object, deferred_response] : std::views::zip(object_batch, responses))
         {
             try
@@ -382,29 +372,16 @@ void AzureObjectStorage::removeObjectsBatchIfExists(
                     add_log_entry(object, avg_elapsed_us, static_cast<Int32>(e.StatusCode), e.Message);
 
                     if (!throw_at_end)
-                    {
                         throw_at_end = std::current_exception();
-                        /// we'll remember just one failed path from the batch, should be enough to investigate if needed
-                        throw_at_end_path = object.remote_path;
-                    }
 
                     continue;
                 }
             }
         }
 
-        /// This looks ugly, but it's needed to ensure we first iterate over all failed requests, and then we repeat try/catch/rethrow properly to translate errors correctly
+        /// Rethrow after iterating all responses so every deferred result is logged.
         if (throw_at_end)
-        {
-            try
-            {
-                std::rethrow_exception(throw_at_end);
-            }
-            catch (const Azure::Core::RequestFailedException & e)
-            {
-                rethrowAzureException(e, throw_at_end_path);
-            }
-        }
+            std::rethrow_exception(throw_at_end);
     }
 }
 
