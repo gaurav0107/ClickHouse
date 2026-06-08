@@ -323,7 +323,6 @@ void ContainerClientWrapper::traceAzureGetObject() const
 }
 
 
-
 void ContainerClientWrapper::applyAccessConditions(
     Azure::Storage::Blobs::BlobAccessConditions & access_conditions,
     const WriteSettings & write_settings)
